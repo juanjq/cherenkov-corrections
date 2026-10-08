@@ -125,28 +125,33 @@ def write_ws_run_relation(init, end, fname_dcheck_flat, fname_ws_reduced, fname_
     with open(fname_ws_reduced, "rb") as f:
         df_ws, dates_ws = pickle.load(f)
 
-    maxdate_ws = np.max(dates_ws)
+    dates_ws = np.asarray(dates_ws, dtype="datetime64[ns]")
+    keep = ~np.isnat(dates_ws)
+    dates_ws, ws_index = dates_ws[keep], df_ws.index[keep]
+    order = np.argsort(dates_ws, kind="stable")
+    dates_ws, ws_index = dates_ws[order], ws_index[order]
+    maxdate_ws = dates_ws[-1]
 
     print(f"Iterating over batch [{init}:{end}] ({len(df_batch)} rows)...")
-    ws_entry, run, srun = [], [], []
+    run = df_batch["obs_id"].to_numpy()
+    srun = df_batch["subrun"].to_numpy()
+    targets = df_batch["time"].to_numpy(dtype="datetime64[ns]")
 
-    # 3. Match WS times
-    for row in df_batch.itertuples(index=False):
-        date_dcheck = row.time
-        
-        run.append(row.obs_id)
-        srun.append(row.subrun)
+    # 3. Nearest WS time per subrun via binary search (O(log M) instead of a full
+    #    argmin over all M WS rows per subrun). Ties go to the earlier entry, as before.
+    if len(dates_ws) == 1:
+        idx = np.zeros(len(targets), dtype=int)
+    else:
+        right = np.clip(np.searchsorted(dates_ws, targets), 1, len(dates_ws) - 1)
+        left = right - 1
+        d_left = np.abs(targets - dates_ws[left])
+        d_right = np.abs(dates_ws[right] - targets)
+        idx = np.where(d_left <= d_right, left, right)
 
-        if date_dcheck > maxdate_ws:
-            ws_entry.append(np.nan)
-        else:
-            # FIX: Convert Pandas Timestamp to numpy.datetime64[ns]
-            target_dt = np.datetime64(date_dcheck)
-            
-            # Now NumPy can handle the array-wide subtraction flawlessly
-            idx = np.argmin(np.abs(dates_ws - target_dt))
-            str_id = str(df_ws.index[idx])
-            ws_entry.append(str_id)
+    ws_entry = [
+        np.nan if t > maxdate_ws else str(ws_index[i])
+        for t, i in zip(targets, idx)
+    ]
 
     print("Writing...")
     with open(fname_ws_run_relation, "a") as f:

@@ -1,5 +1,6 @@
 import os, re, glob, json
 import logging
+import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -158,8 +159,9 @@ def read_dcheck_file(path: Path) -> pd.DataFrame | None:
 
 
 def fix_dcheck_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Turn raw unix timestamps into datetimes and rename to the project's short column names."""
-    df["time"] = df["time"].apply(datetime.fromtimestamp)
+    """Turn raw unix timestamps into (naive, UTC) datetimes and rename to the project's short column names."""
+    # Explicit UTC: datetime.fromtimestamp would silently use the host's local timezone.
+    df["time"] = pd.to_datetime(df["time"], unit="s")
     df["zd"] = 90.0 - df["altitude"]
     return df.rename(columns={"azimuth": "az", "altitude": "alt", "ra_tel": "ra", "dec_tel": "dec"})
 
@@ -231,6 +233,14 @@ def is_job_complete(out_path: Path) -> bool:
         return True
     return out_path.exists() and "Finished" in out_path.read_text(errors="replace")
 
+def queued_job_names() -> set[str]:
+    """Names of this user's Slurm jobs that are pending or running (empty if squeue fails)."""
+    result = subprocess.run(
+        ["squeue", "-h", "-u", os.environ.get("USER", ""), "-o", "%j"],
+        capture_output=True, text=True, check=False,
+    )
+    return set(result.stdout.split()) if result.returncode == 0 else set()
+
 def run_batches(
     items, job_name_fn, cmd_fn, out_dir: Path, *,
     process_inline: bool, resume_from: int = 0, overwrite: bool = False,
@@ -249,10 +259,18 @@ def run_batches(
     """
     processed = skipped = 0
     out_dir.mkdir(parents=True, exist_ok=True)
+    queued = set() if process_inline else queued_job_names()
     for idx, item in enumerate(items[resume_from:], start=resume_from):
         job_name = job_name_fn(idx, item)
         out_path = out_dir / f"{job_name}.out"
         part_file = part_file_fn(idx, item) if part_file_fn else None
+
+        # A job with the same name still in the queue would write the same outputs (and
+        # the same .out), so never submit a duplicate, nor clear its files on overwrite.
+        if job_name in queued:
+            skipped += 1
+            logger.info("[QUEUED SKIP] batch %d (%s) is already pending/running.", idx, job_name)
+            continue
 
         if overwrite:
             # Clear stale cache/data for this batch so a rerun can't be falsely
@@ -284,7 +302,8 @@ def run_batches(
             else:
                 logger.warning("batch %d failed (rc=%d)", idx, result.returncode)
         else:
-            slurm_cmd = f"sbatch {slurm_opts} -J {job_name} -o {out_path} --wrap='{cmd}'"
+            # shlex.quote so commands that contain their own single quotes survive the --wrap
+            slurm_cmd = f"sbatch {slurm_opts} -J {job_name} -o {out_path} --wrap={shlex.quote(cmd)}"
             result = subprocess.run(slurm_cmd, shell=True, text=True, check=False)
             if result.returncode == 0:
                 logger.info("Submitted batch %d: %s", idx, job_name)
@@ -316,6 +335,9 @@ def create_catb(dl1_path, output_path):
     Extracts catB tables from a DL1 file and saves them in the structure
     expected by lstchain_dl1ab.
     """
+    import tables
+    from ctapipe.io import read_table, write_table
+
     with tables.open_file(dl1_path, 'r') as f_in:
         with tables.open_file(output_path, 'w') as f_out:
             # Create the /tel_1 group required by the script
@@ -372,32 +394,28 @@ def write_json_file(data, output_file) -> None:
 # =============================================================================
 
 def calc_light_yield(p0_fit, p1_fit, sigma_p0_fit, sigma_p1_fit, p0_ref):
-	"""
-	Calculate the light yield based on the reference point, AR, alphaR, A2, and alpha2.
+    """Light yield from the cosmics intensity-spectrum power-law fit,
+    LY = (p0 / p0_ref) ** (-1 / (1 + p1)), with its error propagated linearly
+    from the (assumed uncorrelated) uncertainties on p0 and p1.
 
-	Parameters:
-	refpoint (float): The reference point.
-	AR (float): The AR value.
-	alphaR (float): The alphaR value.
-	A2 (float): The A2 value.
-	alpha2 (float): The alpha2 value.
+    Parameters:
+    p0_fit, sigma_p0_fit : fitted rate normalisation (e.g. rate at 422 p.e.) and its error
+    p1_fit, sigma_p1_fit : fitted spectral index and its error
+    p0_ref               : reference normalisation (LY = 1)
 
-	Returns:
-	float: The calculated light yield.
-	float: The error in the light yield
-	"""
+    Returns: (ly, delta_ly)
+    """
+    ratio = p0_fit / p0_ref
+    power_factor = -1 / (1 + p1_fit)
+    ly = ratio ** power_factor
 
-	power_factor = (- 1 / ( 1 + p1_fit))
+    dly_dp0 = -ly / ((1 + p1_fit) * p0_fit)
+    dly_dp1 = ly * np.log(ratio) / (1 + p1_fit) ** 2
 
-	ly	= (p0_fit / p0_ref) ** power_factor
-    
-	dlydA = (p0_fit / p0_ref) ** power_factor * 1 / (1 + p1_fit)	* (-1) / p0_fit
-	dlyda = (p0_fit / p0_ref) ** power_factor * 1 / (1 + p1_fit)**2 * np.log(p0_fit / p0_ref)
+    delta_ly = np.sqrt(dly_dp0 ** 2 * sigma_p0_fit ** 2 + dly_dp1 ** 2 * sigma_p1_fit ** 2)
+    return ly, delta_ly
 
-	delta_ly = np.sqrt((dlydA) ** 2 * sigma_p0_fit ** 2 + (dlyda) ** 2 * sigma_p1_fit ** 2)
-    
-	return ly, delta_ly
-    
+
 def weighted_mean(x, w):
     """NaN-safe weighted mean; falls back to a plain nanmean if weights are unusable."""
     x = np.asarray(x, dtype=float)
