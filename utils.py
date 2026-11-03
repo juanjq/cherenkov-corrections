@@ -2,6 +2,7 @@ import os, re, glob, json
 import logging
 import shlex
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -19,28 +20,33 @@ G, Y, R, C, B, W = "\033[32m", "\033[33m", "\033[31m", "\033[36m", "\033[34m", "
 # Run-wise file-path resolution
 # =============================================================================
 
-def extract_run_number(path: str) -> int | None:
-    """Pull the integer run number out of a filename like '...Run01234.0000.h5'."""
-    match = re.search(r"Run(\d+)", os.path.basename(path))
-    return int(match.group(1)) if match else None
+def _natural_key(s: str) -> list:
+    """Sort key comparing digit runs as numbers, so 'v0.10' sorts after 'v0.9'."""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
 
 
-def resolve_paths_by_run(
-    unique_runs, pattern_new: str, pattern_old: str | None, subrun_glob: str, run_glob: str = "Run*"
-) -> dict:
-    """Glob a NEW and (optionally) OLD data-tier pattern once, then map
-    run_number -> resolved path, with NEW taking priority over OLD.
+def resolve_paths(pattern_new: str, pattern_old: str | None, key_re: str) -> dict:
+    """Glob a NEW and (optionally) OLD data-tier pattern and map key -> path, the key being
+    the int (or tuple of ints) captured by `key_re` in the file name, e.g.
+    r"Run(\\d+)\\.h5" -> run, r"Run(\\d+)\\.(\\d+)\\.h5" -> (run, subrun).
 
-    `subrun_glob` is the run/subrun wildcard fragment to widen into `run_glob`
-    before globbing, e.g. "Run?????.????.h5" -> "Run*".
+    If several files share a key (lstchain versions, tailcuts, NSB tunings...) the choice is
+    deterministic: NEW over OLD, then the last one in natural sort order (highest version).
     """
-    new_files = glob.glob(pattern_new.replace(subrun_glob, run_glob)) if pattern_new else []
-    old_files = glob.glob(pattern_old.replace(subrun_glob, run_glob)) if pattern_old else []
-
-    new_map = {extract_run_number(f): f for f in new_files if extract_run_number(f) is not None}
-    old_map = {extract_run_number(f): f for f in old_files if extract_run_number(f) is not None}
-
-    return {run: new_map.get(run, old_map.get(run)) for run in unique_runs}
+    out, n_extra = {}, 0
+    for pattern in (pattern_old, pattern_new):  # NEW last, so it wins
+        tier = {}
+        for f in sorted(glob.glob(pattern), key=_natural_key) if pattern else []:
+            m = re.search(key_re, os.path.basename(f))
+            if m:
+                key = tuple(int(g) for g in m.groups())
+                key = key[0] if len(key) == 1 else key
+                n_extra += key in tier
+                tier[key] = f
+        out.update(tier)
+    if n_extra:
+        logger.info("%s: %d extra candidate file(s) ignored (several files for the same key)", key_re, n_extra)
+    return out
 
 
 # =============================================================================
@@ -100,7 +106,7 @@ DCHECK_COLUMN_ORDER = [
     "mu_width_mean", "mu_width_stddev", "mu_radius_mean", "mu_radius_stddev",
     "mu_intensity_mean", "mu_hg_peak_sample", "mu_hg_peak_sample_stddev",
     
-    "dcheck_fname", "dl1_srunwise_fname", "dl1_runwise_fname", "dl2_fname", "dl3_fname",
+    "dcheck_fname", "dl1_srunwise_fname", "dl2_fname", "dl3_fname",
 ]
 
 
@@ -172,6 +178,13 @@ def order_dcheck_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df[front + [c for c in df.columns if c not in front]]
 
 
+def save_parquet(df: pd.DataFrame, path: Path) -> None:
+    """Write `df` atomically (temp file + rename): a crash mid-write can't corrupt `path`."""
+    tmp = Path(path).with_suffix(".tmp.parquet")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
 # =============================================================================
 # Weather-station (WS) day-file parsing
 # =============================================================================
@@ -240,6 +253,23 @@ def queued_job_names() -> set[str]:
         capture_output=True, text=True, check=False,
     )
     return set(result.stdout.split()) if result.returncode == 0 else set()
+
+def wait_for_jobs(prefixes, poll: int = 60) -> None:
+    """Block until none of this user's Slurm jobs has a name starting with `prefixes`
+    (a string or a list of them), so a notebook can chain dependent stages."""
+    prefixes = (prefixes,) if isinstance(prefixes, str) else tuple(prefixes)
+    t0 = time.time()
+    while True:
+        result = subprocess.run(
+            ["squeue", "-h", "-u", os.environ.get("USER", ""), "-o", "%j"],
+            capture_output=True, text=True, check=False,
+        )
+        njobs = sum(name.startswith(prefixes) for name in result.stdout.split())
+        if njobs == 0:
+            break
+        print(f"Waiting for {njobs} jobs {prefixes} ... {(time.time() - t0) / 60:.0f} min", end="\r")
+        time.sleep(poll)
+    print(f"\nNo jobs {prefixes} left in the queue ({(time.time() - t0) / 60:.0f} min)")
 
 def run_batches(
     items, job_name_fn, cmd_fn, out_dir: Path, *,
@@ -322,24 +352,18 @@ def chunk_list(items: list, batch_size: int) -> list[list]:
     return [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
 
 
-def dedupe_text_file(path: Path) -> tuple[int, int]:
-    """Remove duplicate lines from a text file in place. Returns (n_total, n_unique)."""
-    lines = path.read_text().splitlines(keepends=True)
-    unique_lines = np.unique(lines)
-    path.write_text("".join(unique_lines))
-    return len(lines), len(unique_lines)
-
-
 def create_catb(dl1_path, output_path):
     """
     Extracts catB tables from a DL1 file and saves them in the structure
-    expected by lstchain_dl1ab.
+    expected by lstchain_dl1ab. Written to a temporary file and renamed when
+    complete, so an interrupted call never leaves a partial output behind.
     """
     import tables
     from ctapipe.io import read_table, write_table
 
+    tmp_path = output_path + ".tmp"
     with tables.open_file(dl1_path, 'r') as f_in:
-        with tables.open_file(output_path, 'w') as f_out:
+        with tables.open_file(tmp_path, 'w') as f_out:
             # Create the /tel_1 group required by the script
             f_out.create_group("/", "tel_1")
             
@@ -347,29 +371,14 @@ def create_catb(dl1_path, output_path):
             for name in ['calibration', 'pedestal', 'flatfield']:
                 data = read_table(f_in, f"/dl1/monitoring/telescope/catB/{name}")
                 write_table(data, f_out, f"/tel_1/{name}")
-    
+    os.replace(tmp_path, output_path)
+
     print(f"CatB file created at: {output_path}")
     return output_path
 
 # =============================================================================
 # JSON helpers
 # =============================================================================
-
-def read_json_files(file_paths) -> list:
-    """Read multiple JSON files and return a list of their contents."""
-    data = []
-    for file_path in file_paths:
-        with open(file_path, "r") as f:
-            data.append(json.load(f))
-    return data
-
-
-def merge_json_data(data_list: list[dict]) -> dict:
-    """Shallow-merge a list of JSON dicts (later entries overwrite earlier ones)."""
-    merged = {}
-    for data in data_list:
-        merged.update(data)
-    return merged
 
 
 def modify_json_data(target_dict: dict, change_dict: dict) -> dict:
@@ -412,6 +421,8 @@ def calc_light_yield(p0_fit, p1_fit, sigma_p0_fit, sigma_p1_fit, p0_ref):
     dly_dp0 = -ly / ((1 + p1_fit) * p0_fit)
     dly_dp1 = ly * np.log(ratio) / (1 + p1_fit) ** 2
 
+    # The datacheck does not store the p0-p1 covariance, so it can't be included here.
+    # p0 is the rate at the 422 p.e. pivot, which keeps that correlation small.
     delta_ly = np.sqrt(dly_dp0 ** 2 * sigma_p0_fit ** 2 + dly_dp1 ** 2 * sigma_p1_fit ** 2)
     return ly, delta_ly
 
@@ -424,8 +435,19 @@ def weighted_mean(x, w):
     if good.sum() == 0 or np.nansum(w[good]) <= 0:
         return np.nanmean(x)
     return np.average(x[good], weights=w[good])
-    
-def fit_drdi(x, y, y_err, *, min_value=1e-2, max_value=2.4, trim_edges=False, min_points=3):
+
+
+def circular_weighted_mean_deg(angle_deg, w):
+    """Weighted mean of angles in degrees, in [0, 360) -- correct across the 0/360 wrap."""
+    a = np.deg2rad(np.asarray(angle_deg, dtype=float))
+    w = np.asarray(w, dtype=float)
+    good = np.isfinite(a) & np.isfinite(w)
+    if not good.any():
+        return np.nan
+    return np.rad2deg(np.arctan2(np.sum(w[good] * np.sin(a[good])), np.sum(w[good] * np.cos(a[good])))) % 360
+
+
+def fit_drdi(x, y, y_err, *, min_value=None, max_value=None, trim_edges=False, min_points=3):
     """Straight-line fit: y = p0 + p1*x. Nothing implicit here -- `x` is used
     exactly as given (no cumsum, no re-derived axis). It must already be the
     x-axis you plan to evaluate/plot the fit against, e.g. real elapsed
@@ -442,15 +464,18 @@ def fit_drdi(x, y, y_err, *, min_value=1e-2, max_value=2.4, trim_edges=False, mi
 
     Weighting -- kept binary on purpose, no partial/imputed weighting:
       - If EVERY surviving point has a finite, positive y_err: weighted
-        least squares (y_err trusted as an absolute 1-sigma uncertainty).
+        least squares. If the scatter is larger than the errors
+        (chi2/ndf > 1), the covariance is inflated by chi2/ndf (PDG scale
+        factor), so u_p0/u_p1 are never smaller than the real scatter allows.
+        chi2/pvalue are kept unscaled: they still tell how well a line with
+        these errors describes the data.
       - Otherwise (any point missing an error, e.g. an upstream error
         column that's all-NaN): plain unweighted least squares. u_p0/u_p1
         still come out finite, just derived from scatter around the line
         rather than from errors you don't have yet.
 
-    Returns: p0, p1, u_p0, u_p1, chi2, pvalue, ndf, error_flag, good
-    `good` is a boolean array the same length as the input, True for points
-    that passed steps 1-2 (regardless of trim_edges).
+    Returns: p0, p1, u_p0, u_p1, chi2, pvalue, ndf, error_flag, cov
+    `cov` is the 2x2 covariance matrix of (p0, p1).
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -471,50 +496,32 @@ def fit_drdi(x, y, y_err, *, min_value=1e-2, max_value=2.4, trim_edges=False, mi
 
     xf, yf, ef = x[fit_mask], y[fit_mask], y_err[fit_mask]
     n = len(xf)
+    nan_cov = np.full((2, 2), np.nan)
     if n <= 2:
-        return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, n, True, good
+        return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, n, True, nan_cov
 
     weighted = np.isfinite(ef).all() and (ef > 0).all()
+    ndf = n - 2
     try:
         if weighted:
             # w = 1/sigma is what np.polyfit expects; cov='unscaled' keeps the
-            # covariance on the absolute scale set by the given errors,
-            # instead of rescaling it by the fit's own residual chi2.
+            # covariance on the absolute scale set by the given errors.
             (p1, p0), cov = np.polyfit(xf, yf, 1, w=1.0 / ef, cov='unscaled')
-            ndf = n - 2
             chi2_val = float(np.sum(((yf - (p0 + p1 * xf)) / ef) ** 2))
-            pval = 1 - chi2.cdf(chi2_val, ndf) if ndf > 0 else np.nan
+            pval = 1 - chi2.cdf(chi2_val, ndf)
+            cov = cov * max(1.0, chi2_val / ndf)
         else:
-            # No (or incomplete) error info -> plain unweighted OLS. chi2/pval
-            # aren't meaningful without real uncertainties, so leave them NaN.
+            # No (or incomplete) error info -> plain unweighted OLS (covariance
+            # from the scatter). chi2/pval aren't meaningful without real
+            # uncertainties, so leave them NaN.
             (p1, p0), cov = np.polyfit(xf, yf, 1, cov=True)
-            ndf, chi2_val, pval = n - 2, np.nan, np.nan
-        u_p1, u_p0 = np.sqrt(cov[0, 0]), np.sqrt(cov[1, 1])
-        return p0, p1, u_p0, u_p1, chi2_val, pval, ndf, False, good
+            chi2_val, pval = np.nan, np.nan
+        cov = cov[::-1, ::-1]  # polyfit gives (p1, p0) order -> (p0, p1)
+        u_p0, u_p1 = np.sqrt(cov[0, 0]), np.sqrt(cov[1, 1])
+        return p0, p1, u_p0, u_p1, chi2_val, pval, ndf, False, cov
     except Exception:
-        return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, n, True, good
-
-def chi2F(params, f, x, y, uy) -> float:
-    """Chi-squared of model `f(x, *params)` against data (y, uy)."""
-    y_pred = f(x, *params)
-    residuals = (y - y_pred) / uy
-    return np.sum(residuals ** 2)
-
-
-def powerlaw(x, norm, pindex):
-    return norm * x ** pindex
+        return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, n, True, nan_cov
 
 
 def straight_line(x, intercept, slope):
     return intercept + slope * x
-
-
-def pol2(x, a, b, c):
-    return a + b * x + c * x * x
-
-
-def sort_based(x_array, ref_array):
-    """Sort `ref_array` ascending and rearrange `x_array` the same way.
-    Returns (sorted_ref_array, reordered_x_array)."""
-    order = np.argsort(ref_array)
-    return np.asarray(ref_array)[order], np.asarray(x_array)[order]

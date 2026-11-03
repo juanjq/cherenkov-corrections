@@ -33,11 +33,14 @@ def get_intensity_cut(fname, run=None, cuts_dir=None):
         print(f"[{run_label}] [ERROR] Process failed with exception: {e}", flush=True)
         int_cut = np.nan
 
-    # Save to text file if running in batch mode
+    # Save to text file if running in batch mode: "<cut>\n<dl2 file>", so the notebook can tell
+    # which DL2 file it comes from. A failure writes nothing and exits non-zero -> retried next time.
     if run is not None and cuts_dir is not None:
+        if not np.isfinite(int_cut):
+            sys.exit(1)
         save_path = Path(cuts_dir, f"{run}.txt")
         print(f"[{run_label}] Exporting result to text file: {save_path}", flush=True)
-        save_path.write_text(str(int_cut))
+        save_path.write_text(f"{int_cut}\n{fname}")
         print(f"[{run_label}] Text file saved successfully.", flush=True)
         
     print(f"--- [{run_label}] Processing finished ---\n", flush=True)
@@ -103,61 +106,6 @@ def query_psf_batch(tstart_iso, tstop_iso, var_name, out_file):
 #     with open(fname, "wb") as f:
 #         pickle.dump([intensity_points, counts], f, pickle.HIGHEST_PROTOCOL)
 #     print("Finished\n")
-
-
-def write_ws_run_relation(init, end, fname_dcheck_flat, fname_ws_reduced, fname_ws_run_relation):
-    """
-    Matches datacheck subruns to the nearest Weather Station (WS) entries.
-    """
-    init, end = int(init), int(end)
-
-    # 1. Read datacheck flat table (now Parquet, not Pickle)
-    # We only load the columns we need to save memory in the SLURM worker
-    df_dcheck = pd.read_parquet(
-        fname_dcheck_flat, 
-        columns=["obs_id", "subrun", "time"]
-    )
-    
-    # Slice the dataframe for the specific SLURM batch
-    df_batch = df_dcheck.iloc[init : end + 1]
-
-    # 2. Read WS reduced data
-    with open(fname_ws_reduced, "rb") as f:
-        df_ws, dates_ws = pickle.load(f)
-
-    dates_ws = np.asarray(dates_ws, dtype="datetime64[ns]")
-    keep = ~np.isnat(dates_ws)
-    dates_ws, ws_index = dates_ws[keep], df_ws.index[keep]
-    order = np.argsort(dates_ws, kind="stable")
-    dates_ws, ws_index = dates_ws[order], ws_index[order]
-    maxdate_ws = dates_ws[-1]
-
-    print(f"Iterating over batch [{init}:{end}] ({len(df_batch)} rows)...")
-    run = df_batch["obs_id"].to_numpy()
-    srun = df_batch["subrun"].to_numpy()
-    targets = df_batch["time"].to_numpy(dtype="datetime64[ns]")
-
-    # 3. Nearest WS time per subrun via binary search (O(log M) instead of a full
-    #    argmin over all M WS rows per subrun). Ties go to the earlier entry, as before.
-    if len(dates_ws) == 1:
-        idx = np.zeros(len(targets), dtype=int)
-    else:
-        right = np.clip(np.searchsorted(dates_ws, targets), 1, len(dates_ws) - 1)
-        left = right - 1
-        d_left = np.abs(targets - dates_ws[left])
-        d_right = np.abs(dates_ws[right] - targets)
-        idx = np.where(d_left <= d_right, left, right)
-
-    ws_entry = [
-        np.nan if t > maxdate_ws else str(ws_index[i])
-        for t, i in zip(targets, idx)
-    ]
-
-    print("Writing...")
-    with open(fname_ws_run_relation, "a") as f:
-        for r, s, e in zip(run, srun, ws_entry):
-            f.write(f"{r}-{s},{e}\n")
-    print("Finished\n")
 
 
 if __name__ == "__main__":

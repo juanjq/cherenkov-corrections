@@ -1,27 +1,21 @@
-**__pycache__**
-**.ipynb_checkpoints**
-**FITSIndexWriter.provenance.log
-**FollowupParameters_LST.ini
-**.out
-**.png
-**config_*.json
-**.parquet
-**processed_files.txt
-**.pkl
-**intensity_cuts**
-# Not storing plots
-**/plots/*
+# Old work, kept locally only
+_old/
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
+
+# Outputs, logs and plots
+plots/
 *.png
 *.jpg
-# Not storing temporal jupyter files
-**/__pycache__/*
-**/.ipynb_checkpoints/*
 *.log
-**.out
-# Not storing save-state of objects
-**/objects/*
-# Other large files
-**/data/*
+*.out
+
+# Large / regenerable data (a few files under data/ are tracked explicitly)
+data/*
+*.parquet
 *.h5
-*.pkl
 *.npz
+*.pkl
+*.fits
