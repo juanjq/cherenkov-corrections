@@ -207,6 +207,9 @@ WS_COL_MAP = {
 }
 
 
+WS_NO_DATA_IS_MINUS_ONE = ("TD", "TS")  # raw columns where -1 is a "no data" sentinel, not a measurement
+
+
 def load_ws_day(day: pd.Timestamp, path_ws: Path) -> pd.DataFrame | None:
     """Parse one WS day file (`<path_ws>/<YYYY_MM>/WSalldata_<YYMMDD>.txt`).
     Returns a DataFrame indexed by Datetime, or None if the file is missing/empty."""
@@ -227,12 +230,17 @@ def load_ws_day(day: pd.Timestamp, path_ws: Path) -> pd.DataFrame | None:
     df.index.name = "Datetime"
     df = df.drop(columns=["Date", "Time"])
 
-    return (
+    df = (
         df.stack(future_stack=True)
         .str.extract(WS_STRIP_RE, expand=False)
         .unstack()
         .astype(float)
     )
+    # The TNG dust (TD) and seeing (TS) monitors write -1 when they have no valid reading
+    for col in WS_NO_DATA_IS_MINUS_ONE:
+        if col in df.columns:
+            df[col] = df[col].mask(df[col] == -1)
+    return df
 
 
 # =============================================================================
@@ -525,3 +533,152 @@ def fit_drdi(x, y, y_err, *, min_value=None, max_value=None, trim_edges=False, m
 
 def straight_line(x, intercept, slope):
     return intercept + slope * x
+
+
+def group_constant_values(t, dur, y, ye, span_singles=False):
+    """Collapse consecutive subruns sharing the same (value, error) into one plot point.
+
+    Some quantities (notably LY_b3) are computed as averages over groups of subruns, so the
+    table repeats one value over N subruns. Each such block is returned as a single point at
+    the block centre, with an x half-width covering all its subruns (block = [first start,
+    last start + last duration]).
+
+    A block made of a single subrun (i.e. real subrunwise values) is by default returned as a plain
+    point: x = its start time, x half-width = 0. With span_singles=True it is treated as any other
+    block (centre and half-width of its own duration).
+
+    t   : start time of each subrun [s]
+    dur : duration of each subrun [s] (or None)
+    y, ye : value and its error per subrun
+    Returns (x_center, x_halfwidth, y, yerr) as numpy arrays, one entry per block.
+    """
+    t = np.asarray(t, dtype=float)
+    y = np.asarray(y, dtype=float)
+    ye = np.asarray(ye, dtype=float)
+    dur = np.zeros_like(t) if dur is None else np.nan_to_num(np.asarray(dur, dtype=float))
+
+    same = np.zeros(len(y), dtype=bool)
+    same[1:] = (np.isclose(y[1:], y[:-1], rtol=0, atol=1e-12, equal_nan=True)
+                & np.isclose(ye[1:], ye[:-1], rtol=0, atol=1e-12, equal_nan=True))
+    block = np.cumsum(~same)
+
+    xc, xh, yy, yye = [], [], [], []
+    for b in np.unique(block):
+        m = block == b
+        if m.sum() == 1 and not span_singles:
+            xc.append(t[m][0]); xh.append(0.0)
+        else:
+            start, end = t[m].min(), (t[m] + dur[m]).max()
+            xc.append((start + end) / 2); xh.append((end - start) / 2)
+        yy.append(y[m][0]); yye.append(ye[m][0])
+    return np.array(xc), np.array(xh), np.array(yy), np.array(yye)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Automatic run-quality metrics (used by 2_data_sel.ipynb)
+# ──────────────────────────────────────────────────────────────────────────
+def _rolling_median(x, window):
+    if window <= 1:
+        return np.asarray(x, dtype=float)
+    return pd.Series(x).rolling(window, center=True, min_periods=1).median().to_numpy()
+
+
+def ly_fit_quality(tab, row, source, *, rel_err_max=0.05, sys_floor=0.01,
+                   pull_clip=3.0, smooth_window=None, trim_edges=None, min_pts_scatter=5,
+                   partial_group_frac=0.75):
+    """How well does the stored straight-line fit describe the subrun-wise LY of ONE run?
+
+    `tab`: the subrun rows of the run (flat table); `row`: its run-wise row (holds
+    `{source}_fit_p0/p1`). Uses exactly the points the upstream fit used (LY_b3: one
+    point per group of subruns; LY_i: subruns with the first/last one dropped) and the
+    same x-axis (seconds since the first subrun). Nothing is re-fitted.
+
+    Why not the plain chi2/ndf?  (1) Quoted errors underestimate the real scatter (median
+    LY_i chi2/ndf ~ 2), so a fixed chi2/ndf limit is badly calibrated; (2) a point with a
+    huge error bar (e.g. the short last LY_b3 group) has ~0 weight, so a wild point
+    passes with chi2/ndf < 1; (3) a single isolated outlier among 150 subruns blows up
+    chi2/ndf while being harmless for the line. So here:
+      * "reliable" points only: relative error <= `rel_err_max` (junk tail points out);
+        for LY_b3 the last group is also left out when it averages fewer than
+        `partial_group_frac` x the typical number of subruns (a short tail group is
+        legitimately noisier; the same reason LY_i drops its edge subruns);
+      * `dev_max`   = max |data - fit| / fit of the (rolling-median smoothed) residual:
+                       the size of the worst SUSTAINED deviation (step / dip), scale-free
+                       and independent of the quoted errors. Isolated outliers are
+                       suppressed by the smoothing (`smooth_window` subruns; 1 for LY_b3
+                       whose points are already group averages, 7 for LY_i);
+      * `scatter`   = 1.4826*MAD of the relative residual (robust noise level);
+      * `chi2_red`  = chi2/ndf with a systematic floor `sys_floor`*y added in quadrature to
+                       the errors and pulls clipped at `pull_clip` sigma (robust chi2/ndf).
+    Returns a dict of floats (NaN when not computable).
+    """
+    out = dict(n_pts=0, n_unreliable=0, dev_max=np.nan, scatter=np.nan, chi2_red=np.nan)
+    p0, p1 = row.get(f"{source}_fit_p0", np.nan), row.get(f"{source}_fit_p1", np.nan)
+    if not (np.isfinite(p0) and np.isfinite(p1)):
+        return out
+    if smooth_window is None:
+        smooth_window = 1 if source == "ly_b3" else 7
+    if trim_edges is None:
+        trim_edges = source == "ly_i"           # mirrors the upstream fit
+
+    tab = tab.sort_values("subrun")
+    t_all = (pd.to_datetime(tab["time"]) - pd.to_datetime(tab["time"]).min()).dt.total_seconds().to_numpy()
+    y = tab[source].to_numpy(dtype=float)
+    e = tab[f"{source}_err"].to_numpy(dtype=float)
+    if source == "ly_b3" and "ly_b3_subrun_ini" in tab.columns:
+        d = pd.DataFrame({"k": tab["ly_b3_subrun_ini"].to_numpy(), "t": t_all, "y": y, "e": e}).dropna(subset=["k", "y"])
+        d = d.groupby("k").agg(t=("t", "mean"), y=("y", "first"), e=("e", "first"), n=("y", "size"))
+        t, y, e = d["t"].to_numpy(), d["y"].to_numpy(), d["e"].to_numpy()
+        partial = np.zeros(len(d), dtype=bool)
+        if len(d) > 2 and d["n"].iloc[-1] < partial_group_frac * d["n"].median():
+            partial[-1] = True
+    else:
+        m = np.isfinite(y)
+        t, y, e = t_all[m], y[m], e[m]
+        partial = np.zeros(len(t), dtype=bool)
+    if trim_edges and len(t) > 3:
+        t, y, e, partial = t[1:-1], y[1:-1], e[1:-1], partial[1:-1]
+
+    fit = p0 + p1 * t
+    ok = np.isfinite(y) & np.isfinite(fit) & (np.abs(fit) > 0)
+    rel_err = np.where(ok, e / np.where(y != 0, y, np.nan), np.nan)
+    reliable = ok & ~partial & (np.isnan(rel_err) | (rel_err <= rel_err_max))    # no error given -> keep
+    out["n_pts"] = int(reliable.sum())
+    out["n_unreliable"] = int((ok & ~reliable).sum())
+    if reliable.sum() < 2:
+        return out
+
+    rel = ((y - fit) / fit)[reliable]
+    out["dev_max"] = float(np.abs(_rolling_median(rel, smooth_window)).max())
+    if len(rel) >= min_pts_scatter:
+        out["scatter"] = float(1.4826 * np.median(np.abs(rel - np.median(rel))))
+    ndf = len(rel) - 2
+    if ndf > 0:
+        sig = np.sqrt(np.nan_to_num(e[reliable]) ** 2 + (sys_floor * y[reliable]) ** 2)
+        pull = np.clip((y[reliable] - fit[reliable]) / sig, -pull_clip, pull_clip)
+        out["chi2_red"] = float(np.sum(pull ** 2) / ndf)
+    return out
+
+
+def rate_stability(tab, col="ZD_corrected_cosmics_rate_at_422_pe", smooth_window=7, min_pts=8):
+    """LY-independent stability probe: the ZD-corrected cosmic rate within ONE run.
+    Returns `rate_sust` (largest |rolling-median rate / run median - 1|: sustained dip or
+    jump, e.g. a cloud passing; isolated glitches are suppressed) and `rate_drift`
+    (|linear trend| x run length / median: slow monotonic drift)."""
+    out = dict(rate_sust=np.nan, rate_drift=np.nan)
+    if col not in tab.columns:
+        return out
+    tab = tab.sort_values("subrun")
+    t = (pd.to_datetime(tab["time"]) - pd.to_datetime(tab["time"]).min()).dt.total_seconds().to_numpy()
+    r = tab[col].to_numpy(dtype=float)
+    m = np.isfinite(r) & np.isfinite(t)
+    if m.sum() < min_pts:
+        return out
+    t, r = t[m], r[m]
+    med = np.median(r)
+    if not med > 0:
+        return out
+    out["rate_sust"] = float(np.abs(_rolling_median(r / med - 1.0, smooth_window)).max())
+    slope = np.polyfit(t, r, 1)[0]
+    out["rate_drift"] = float(abs(slope) * (t.max() - t.min()) / med)
+    return out
